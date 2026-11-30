@@ -78,7 +78,8 @@ object SessionStore {
         lines: List<String>,
         apps: Collection<String>,
         startedAt: Long,
-        md: Boolean
+        md: Boolean,
+        removed: Map<String, Int> = emptyMap()
     ): File? {
         if (lines.isEmpty()) return null
         val ext = if (md) "md" else "txt"
@@ -103,6 +104,10 @@ object SessionStore {
             sb.append("- Duration: ").append(secs / 60).append("m ").append(secs % 60).append("s\n")
             if (apps.isNotEmpty()) sb.append("- Apps: ").append(apps.joinToString(", ")).append('\n')
             sb.append("- Paragraphs: ").append(body.size).append('\n')
+            if (removed.isNotEmpty()) {
+                sb.append("- Junk lines removed: ").append(removed.size)
+                    .append(" different (listed at the end of this file)\n")
+            }
             if (tidy && gaps > 0) {
                 sb.append("- Possible gaps: ").append(gaps)
                     .append(" (usually ad breaks; turn cleaning off to see where)\n")
@@ -110,6 +115,15 @@ object SessionStore {
             sb.append("\n---\n\n")
             sb.append(body.joinToString("\n\n"))
             sb.append('\n')
+            if (removed.isNotEmpty()) {
+                // Kept after the story text so it is easy to ignore, and easy to check for wrongly removed lines.
+                sb.append("\n---\n\n## Removed lines (check these)\n\n")
+                for ((line, n) in removed) {
+                    sb.append("- ").append(line.replace('\n', ' '))
+                    if (n > 1) sb.append("  (x").append(n).append(')')
+                    sb.append('\n')
+                }
+            }
         } else {
             sb.append(body.joinToString(sep))
             sb.append('\n')

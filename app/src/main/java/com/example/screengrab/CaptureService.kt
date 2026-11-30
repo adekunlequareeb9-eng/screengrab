@@ -62,6 +62,8 @@ class CaptureService : AccessibilityService() {
     private var merger = Merger()
     @Volatile private var junkWords: List<String> = emptyList()
     private val apps = LinkedHashSet<String>()
+    // Junk lines that were removed this session, with how many times each was seen (for the md report).
+    private val removed = LinkedHashMap<String, Int>()
     private var startedAt = 0L
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -102,7 +104,8 @@ class CaptureService : AccessibilityService() {
                 if (up) lines.reversed() else lines,
                 synchronized(lock) { ArrayList(apps) },
                 startedAt,
-                Prefs.isMd(this)
+                Prefs.isMd(this),
+                synchronized(lock) { LinkedHashMap(removed) }
             )
         }
         closePicker()
@@ -141,7 +144,13 @@ class CaptureService : AccessibilityService() {
         if (pkg == packageName) return
 
         val items = ArrayList<Item>(64)
-        collect(root, region, items, 0)
+        val junk = ArrayList<String>()
+        collect(root, region, items, 0, junk)
+        if (junk.isNotEmpty()) {
+            synchronized(lock) {
+                for (j in junk) removed[j] = (removed[j] ?: 0) + 1
+            }
+        }
         if (items.isEmpty()) return
 
         var lines = buildLines(items)
@@ -153,7 +162,13 @@ class CaptureService : AccessibilityService() {
         main.post { updateButton() }
     }
 
-    private fun collect(n: AccessibilityNodeInfo?, reg: Rect?, out: MutableList<Item>, depth: Int) {
+    private fun collect(
+        n: AccessibilityNodeInfo?,
+        reg: Rect?,
+        out: MutableList<Item>,
+        depth: Int,
+        junkOut: MutableList<String>
+    ) {
         if (n == null || depth > 60) return
         if (!n.isVisibleToUser) return
         val b = Rect()
@@ -169,10 +184,13 @@ class CaptureService : AccessibilityService() {
             }
             // Ads and buttons are dropped one node at a time, BEFORE nodes on the same row are joined,
             // so a floating ad can never take a story line down with it.
-            if (s.isNotEmpty() && inRegion(b, reg) && !Junk.isJunk(s, junkWords)) out.add(Item(b, s))
+            // Every removed line is remembered so the saved report can show what was thrown away.
+            if (s.isNotEmpty() && inRegion(b, reg)) {
+                if (Junk.isJunk(s, junkWords)) junkOut.add(s) else out.add(Item(b, s))
+            }
         }
         for (i in 0 until n.childCount) {
-            collect(n.getChild(i), reg, out, depth + 1)
+            collect(n.getChild(i), reg, out, depth + 1, junkOut)
         }
     }
 
@@ -218,6 +236,7 @@ class CaptureService : AccessibilityService() {
         synchronized(lock) {
             merger = Merger()
             apps.clear()
+            removed.clear()
         }
         startedAt = System.currentTimeMillis()
         recording = true
@@ -238,7 +257,8 @@ class CaptureService : AccessibilityService() {
                 if (up) lines.reversed() else lines,
                 used,
                 startedAt,
-                Prefs.isMd(this)
+                Prefs.isMd(this),
+                synchronized(lock) { LinkedHashMap(removed) }
             )
             main.post {
                 updateButton()
