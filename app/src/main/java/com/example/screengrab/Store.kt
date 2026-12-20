@@ -37,6 +37,19 @@ object Prefs {
         p(c).edit().putString("junk", v).apply()
     }
 
+    /** Lines the user restored from the removed list (real text that looked like an ad). Lowercase, one per line. */
+    fun keep(c: Context): Set<String> =
+        (p(c).getString("keep", "") ?: "").split('\n').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+    fun addKeep(c: Context, items: Collection<String>) {
+        val all = LinkedHashSet<String>(keep(c))
+        for (i in items) {
+            val t = i.trim().lowercase()
+            if (t.isNotEmpty()) all.add(t)
+        }
+        p(c).edit().putString("keep", all.joinToString("\n")).apply()
+    }
+
     fun controls(c: Context): Boolean = p(c).getBoolean("controls", true)
     fun setControls(c: Context, v: Boolean) {
         p(c).edit().putBoolean("controls", v).apply()
@@ -61,18 +74,28 @@ object Prefs {
 
 object SessionStore {
 
+    private const val NL = '\u2028'
+
     fun dir(c: Context): File {
         val d = File(c.filesDir, "sessions")
         if (!d.exists()) d.mkdirs()
         return d
     }
 
+    /** Finished sessions (the tidy .md/.txt files). The .raw files next to them are not listed. */
     fun list(c: Context): List<File> =
         (dir(c).listFiles() ?: emptyArray<File>())
-            .filter { it.isFile }
+            .filter { it.isFile && (it.extension == "md" || it.extension == "txt") }
             .sortedByDescending { it.lastModified() }
 
-    /** Writes one finished session. Returns the file, or null if nothing was captured. */
+    /** The untouched recording that a finished session was made from. */
+    fun rawFor(f: File): File = File(f.parentFile, f.nameWithoutExtension + ".raw")
+
+    /**
+     * Writes one finished session. Everything captured goes into a .raw file first, untouched.
+     * The tidy file is then made from it with the ignore list applied.
+     * Returns the tidy file, or null if nothing was captured.
+     */
     fun save(
         c: Context,
         lines: List<String>,
@@ -81,28 +104,79 @@ object SessionStore {
         md: Boolean
     ): File? {
         if (lines.isEmpty()) return null
-        val ext = if (md) "md" else "txt"
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(startedAt))
-        var f = File(dir(c), "capture_$stamp.$ext")
+        var base = "capture_$stamp"
         var i = 2
-        while (f.exists()) {
-            f = File(dir(c), "capture_${stamp}_$i.$ext")
+        while (File(dir(c), "$base.raw").exists()) {
+            base = "capture_${stamp}_$i"
             i++
         }
         val secs = ((System.currentTimeMillis() - startedAt) / 1000).coerceAtLeast(0)
-        val gaps = lines.count { it == Merger.GAP }
+        val raw = File(dir(c), "$base.raw")
+        val sb = StringBuilder()
+        sb.append("#raw|").append(startedAt).append('|').append(secs).append('|')
+            .append(apps.joinToString(";")).append('\n')
+        for (l in lines) {
+            sb.append(l.replace('\r', ' ').replace('\n', NL)).append('\n')
+        }
+        raw.writeText(sb.toString())
+        return build(c, raw, if (md) "md" else "txt")
+    }
+
+    private class Loaded(val startedAt: Long, val secs: Long, val apps: List<String>, val rows: List<String>)
+
+    private fun load(raw: File): Loaded? {
+        val all = try {
+            raw.readLines()
+        } catch (e: Exception) {
+            return null
+        }
+        if (all.isEmpty() || !all[0].startsWith("#raw|")) return null
+        val meta = all[0].split('|')
+        val started = meta.getOrNull(1)?.toLongOrNull() ?: 0L
+        val secs = meta.getOrNull(2)?.toLongOrNull() ?: 0L
+        val apps = (meta.getOrNull(3) ?: "").split(';').filter { it.isNotEmpty() }
+        val rows = all.drop(1).map { it.replace(NL, '\n') }.filter { it.isNotEmpty() }
+        return Loaded(started, secs, apps, rows)
+    }
+
+    /**
+     * Makes (or remakes) the tidy file from a .raw recording. This is the one place the ignore list is applied:
+     * ad pieces are taken out piece by piece, so a real line sitting next to an ad is kept.
+     */
+    fun build(c: Context, raw: File, ext: String): File? {
+        val data = load(raw) ?: return null
+        val words = Junk.parse(Prefs.junk(c))
+        val keep = Prefs.keep(c)
+        val kept = ArrayList<String>()
+        var removedCount = 0
+        for (row in data.rows) {
+            val st = Junk.strip(row, words, keep)
+            removedCount += st.removed.size
+            if (st.text.isNotBlank()) kept.add(st.text)
+        }
+        if (kept.isEmpty()) return null
+        val md = ext == "md"
+        val f = File(raw.parentFile, raw.nameWithoutExtension + "." + ext)
+        val other = File(raw.parentFile, raw.nameWithoutExtension + "." + (if (md) "txt" else "md"))
+        if (other.exists()) other.delete()
+        val gaps = kept.count { it == Merger.GAP }
         val tidy = Prefs.clean(c)
-        val body = if (tidy) Cleaner.clean(lines) else lines
+        val body = if (tidy) Cleaner.clean(kept) else kept
         val sep = if (tidy) "\n\n" else "\n"
         val sb = StringBuilder()
         if (md) {
             sb.append("# Screen capture\n\n")
             sb.append("- Started: ")
-                .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(startedAt)))
+                .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(data.startedAt)))
                 .append('\n')
-            sb.append("- Duration: ").append(secs / 60).append("m ").append(secs % 60).append("s\n")
-            if (apps.isNotEmpty()) sb.append("- Apps: ").append(apps.joinToString(", ")).append('\n')
+            sb.append("- Duration: ").append(data.secs / 60).append("m ").append(data.secs % 60).append("s\n")
+            if (data.apps.isNotEmpty()) sb.append("- Apps: ").append(data.apps.joinToString(", ")).append('\n')
             sb.append("- Paragraphs: ").append(body.size).append('\n')
+            if (removedCount > 0) {
+                sb.append("- Removed by ignore list: ").append(removedCount)
+                    .append(" pieces (open the session and tap Removed to check them)\n")
+            }
             if (tidy && gaps > 0) {
                 sb.append("- Possible gaps: ").append(gaps)
                     .append(" (usually ad breaks; turn cleaning off to see where)\n")
@@ -116,5 +190,24 @@ object SessionStore {
         }
         f.writeText(sb.toString())
         return f
+    }
+
+    /** What the ignore list would take out of a recording, as (text, how many times), most frequent first. */
+    fun removed(c: Context, raw: File): List<Pair<String, Int>> {
+        val data = load(raw) ?: return emptyList()
+        val words = Junk.parse(Prefs.junk(c))
+        val keep = Prefs.keep(c)
+        val counts = LinkedHashMap<String, Int>()
+        val shown = HashMap<String, String>()
+        for (row in data.rows) {
+            for (piece in Junk.strip(row, words, keep).removed) {
+                val k = piece.lowercase()
+                counts[k] = (counts[k] ?: 0) + 1
+                if (!shown.containsKey(k)) shown[k] = piece
+            }
+        }
+        return counts.entries
+            .sortedByDescending { it.value }
+            .map { Pair(shown[it.key] ?: it.key, it.value) }
     }
 }
