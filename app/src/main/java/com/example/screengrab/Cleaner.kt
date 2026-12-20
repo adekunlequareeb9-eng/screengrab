@@ -1,6 +1,18 @@
 package com.example.screengrab
 
-/** Lines (ads, buttons) that are never worth saving. Matching is case-insensitive. */
+/** Marks the border between separate pieces of text that sit on the same screen row. */
+object Seg {
+    const val SEP = '\u001F'
+}
+
+/** What is left of one raw row after the ignore list is applied, and what was taken out. */
+class Stripped(val text: String, val removed: List<String>)
+
+/**
+ * Lines (ads, buttons) that are not saved. Matching is case-insensitive.
+ * Recording never uses this to drop anything: it only runs when a session is saved,
+ * and anything the user marked as real text (the keep list) is never removed.
+ */
 object Junk {
 
     fun parse(s: String): List<String> =
@@ -21,15 +33,28 @@ object Junk {
      * and the line is at most 25 characters longer). Longer text that merely mentions a phrase is story
      * text and is kept.
      */
-    fun isJunk(line: String, words: List<String>): Boolean {
+    fun isJunk(line: String, words: List<String>, keep: Set<String> = emptySet()): Boolean {
         val t = line.trim().lowercase()
         if (t.isEmpty()) return true
+        if (t in keep) return false
         if (t in builtin || price.matches(t)) return true
         for (w in words) {
             if (t == w) return true
             if (w.length >= 12 && t.length <= w.length + 25 && t.contains(w)) return true
         }
         return false
+    }
+
+    /** Takes the ad pieces out of one raw row. Gap markers pass through untouched. */
+    fun strip(row: String, words: List<String>, keep: Set<String>): Stripped {
+        if (row == Merger.GAP) return Stripped(row, emptyList())
+        val kept = ArrayList<String>()
+        val removed = ArrayList<String>()
+        for (seg in row.split(Seg.SEP)) {
+            if (seg.isBlank()) continue
+            if (isJunk(seg, words, keep)) removed.add(seg.trim()) else kept.add(seg.trim())
+        }
+        return Stripped(kept.joinToString(" "), removed)
     }
 }
 
