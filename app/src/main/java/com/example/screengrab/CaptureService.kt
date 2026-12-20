@@ -60,7 +60,10 @@ class CaptureService : AccessibilityService() {
     @Volatile private var region: Rect? = null
     @Volatile private var up = false
     private var merger = Merger()
+    // Only used to compare rows while recording (so an ad popping in and out can't break smart resume).
+    // Nothing is removed while recording; the ignore list is applied once, when the session is saved.
     @Volatile private var junkWords: List<String> = emptyList()
+    @Volatile private var keepWords: Set<String> = emptySet()
     private val apps = LinkedHashSet<String>()
     private var startedAt = 0L
 
@@ -96,7 +99,7 @@ class CaptureService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         if (recording) {
             recording = false
-            val lines = synchronized(lock) { ArrayList(merger.lines) }
+            val lines = synchronized(lock) { ArrayList(merger.rawLines()) }
             SessionStore.save(
                 this,
                 if (up) lines.reversed() else lines,
@@ -144,10 +147,10 @@ class CaptureService : AccessibilityService() {
         collect(root, region, items, 0)
         if (items.isEmpty()) return
 
-        var lines = buildLines(items)
-        if (up) lines = lines.reversed()
+        var rows = buildRows(items)
+        if (up) rows = rows.reversed()
         synchronized(lock) {
-            merger.add(lines)
+            merger.add(rows)
             if (pkg.isNotEmpty()) apps.add(pkg)
         }
         main.post { updateButton() }
@@ -167,9 +170,8 @@ class CaptureService : AccessibilityService() {
             if (s.isEmpty() && n.childCount == 0) {
                 s = n.contentDescription?.toString()?.trim() ?: ""
             }
-            // Ads and buttons are dropped one node at a time, BEFORE nodes on the same row are joined,
-            // so a floating ad can never take a story line down with it.
-            if (s.isNotEmpty() && inRegion(b, reg) && !Junk.isJunk(s, junkWords)) out.add(Item(b, s))
+            // Every piece of text in the area is captured, ads included. Ads are taken out later, when saving.
+            if (s.isNotEmpty() && inRegion(b, reg)) out.add(Item(b, s))
         }
         for (i in 0 until n.childCount) {
             collect(n.getChild(i), reg, out, depth + 1)
@@ -185,8 +187,11 @@ class CaptureService : AccessibilityService() {
         return inter / area >= 0.3 || reg.contains(b.centerX(), b.centerY())
     }
 
-    /** Sorts nodes top-to-bottom and joins the ones on the same row left-to-right. */
-    private fun buildLines(items: List<Item>): List<String> {
+    /**
+     * Sorts nodes top-to-bottom and joins the ones on the same row left-to-right.
+     * raw keeps every piece (separated by Seg.SEP); key leaves out the ad pieces and is only used to compare rows.
+     */
+    private fun buildRows(items: List<Item>): List<Row> {
         val sorted = items.sortedWith(compareBy({ it.r.top }, { it.r.left }))
         val rows = ArrayList<MutableList<Item>>()
         var rowCy = 0
@@ -202,7 +207,10 @@ class CaptureService : AccessibilityService() {
             }
         }
         return rows.map { row ->
-            row.sortedBy { it.r.left }.joinToString(" ") { it.s }
+            val nodes = row.sortedBy { it.r.left }
+            val raw = nodes.joinToString(Seg.SEP.toString()) { it.s }
+            val key = nodes.filter { !Junk.isJunk(it.s, junkWords, keepWords) }.joinToString(" ") { it.s }
+            Row(key, raw)
         }
     }
 
@@ -215,6 +223,7 @@ class CaptureService : AccessibilityService() {
     private fun startSession() {
         up = Prefs.isUp(this)
         junkWords = Junk.parse(Prefs.junk(this))
+        keepWords = Prefs.keep(this)
         synchronized(lock) {
             merger = Merger()
             apps.clear()
@@ -231,7 +240,7 @@ class CaptureService : AccessibilityService() {
         updateButton()
         worker.execute {
             captureNow(true) // one last snapshot
-            val lines = synchronized(lock) { ArrayList(merger.lines) }
+            val lines = synchronized(lock) { ArrayList(merger.rawLines()) }
             val used = synchronized(lock) { ArrayList(apps) }
             val f = SessionStore.save(
                 this,
@@ -242,7 +251,7 @@ class CaptureService : AccessibilityService() {
             )
             main.post {
                 updateButton()
-                val msg = if (f == null) "Nothing captured" else "Saved ${lines.size} lines: ${f.name}"
+                val msg = if (f == null) "Nothing captured" else "Saved: ${f.name}"
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
         }
@@ -360,7 +369,7 @@ class CaptureService : AccessibilityService() {
         val b = recBtn ?: return
         val bg = b.background as GradientDrawable
         if (recording) {
-            val n = synchronized(lock) { merger.lines.size }
+            val n = synchronized(lock) { merger.size }
             b.text = "■ STOP · $n"
             bg.setColor(RED)
         } else {
