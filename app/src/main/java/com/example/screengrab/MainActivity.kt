@@ -109,7 +109,7 @@ class MainActivity : Activity() {
         }
         showClean()
         root.addView(cleanBtn)
-        root.addView(btn("Ignore list: ads and buttons to skip") { editJunk() })
+        root.addView(btn("Ignore list: ads and buttons removed when saving") { editJunk() })
 
         val h = label("Saved sessions", 18f, true)
         h.setPadding(0, dp(16), 0, dp(4))
@@ -189,11 +189,11 @@ class MainActivity : Activity() {
             )
         )
         AlertDialog.Builder(this)
-            .setTitle("Skip lines like these (one per line)")
+            .setTitle("Remove lines like these when saving (one per line)")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
                 Prefs.setJunk(this, input.text.toString())
-                Toast.makeText(this, "Saved. Applies to the next recording.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Saved. Applies when a session is saved or rebuilt.", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton("Reset") { _, _ ->
                 Prefs.setJunk(this, Prefs.DEFAULT_JUNK)
@@ -233,10 +233,14 @@ class MainActivity : Activity() {
         actions.addView(small("Copy") { copy(f.name, text) })
         actions.addView(small("Share") { share(f.name, text) })
         actions.addView(small("Export") { export(f) })
+        if (SessionStore.rawFor(f).exists()) {
+            actions.addView(small("Removed") { reviewRemoved(f, dlg) })
+        }
         actions.addView(small("Delete") {
             AlertDialog.Builder(this).setTitle("Delete this session?")
                 .setPositiveButton("Delete") { _, _ ->
                     f.delete()
+                    SessionStore.rawFor(f).delete()
                     dlg.dismiss()
                     refresh()
                 }
@@ -259,6 +263,41 @@ class MainActivity : Activity() {
             )
         )
         dlg.show()
+    }
+
+    /**
+     * Lists what the ignore list took out of this session. Tick anything that was real text and
+     * restore it: it is remembered as "keep" and the session is rebuilt from the untouched recording.
+     */
+    private fun reviewRemoved(f: File, parent: AlertDialog) {
+        val raw = SessionStore.rawFor(f)
+        val items = SessionStore.removed(this, raw)
+        if (items.isEmpty()) {
+            Toast.makeText(this, "Nothing was removed from this session", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = items.map { it.second.toString() + "x  " + it.first.take(70) }.toTypedArray()
+        val checked = BooleanArray(items.size)
+        AlertDialog.Builder(this)
+            .setTitle("Removed. Tick real text to restore")
+            .setMultiChoiceItems(labels, checked) { _, i, v -> checked[i] = v }
+            .setPositiveButton("Restore ticked") { _, _ ->
+                val back = ArrayList<String>()
+                for (i in items.indices) {
+                    if (checked[i]) back.add(items[i].first)
+                }
+                if (back.isEmpty()) {
+                    Toast.makeText(this, "Nothing ticked", Toast.LENGTH_SHORT).show()
+                } else {
+                    Prefs.addKeep(this, back)
+                    SessionStore.build(this, raw, f.extension)
+                    parent.dismiss()
+                    refresh()
+                    Toast.makeText(this, "Restored. Session rebuilt.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun copy(name: String, text: String) {
