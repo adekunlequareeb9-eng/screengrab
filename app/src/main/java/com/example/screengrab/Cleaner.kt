@@ -25,8 +25,17 @@ object Junk {
     }
 
     // Gift buttons and prices that float over the story: "Flower", "Like", "Free", "₦200.00".
-    private val builtin = setOf("flower", "like", "free", "gift", "gifts", "coffee", "champagne", "luxury car")
+    private val builtin = setOf(
+        "flower", "like", "free", "gift", "gifts", "coffee", "champagne", "luxury car",
+        // Reader-app furniture that sits between chapters (seen in NovelUp).
+        "empty image", "please reload and try again", "something went wrong", "reload",
+        "cover image", "chapter comments", "author",
+        "thanks for your support, it motivates me to keep writing."
+    )
     private val price = Regex("""^[₦$€£]\s?[\d,.]+$""")
+
+    // A lone number or a lone capital letter on its own row is a counter or an icon label ("6", "T"), not story.
+    private val stray = Regex("""^(\d{1,3}|[A-Z])$""")
 
     private fun hasLetter(t: String): Boolean = t.any { it.isLetter() }
 
@@ -51,7 +60,7 @@ object Junk {
             changed = false
             guard++
             val low = t.lowercase()
-            if (low in builtin || price.matches(low)) {
+            if (low in builtin || price.matches(low) || stray.matches(t)) {
                 removed.add(t)
                 t = ""
                 break
@@ -128,6 +137,17 @@ object Cleaner {
             c == '’' || c == '…' || c == ':' || c == ']' || c == '*'
     }
 
+    /**
+     * A short run of Capitalised Words ("Ice pop The Beauty Hunter: Hidden Power Unleashed") is an author name or a
+     * book title left over from the reader app, not a sentence that was cut off, so it must not raise the cut marker.
+     */
+    private fun looksLikeLabel(s: String): Boolean {
+        val words = s.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 12) return false
+        val caps = words.count { it[0].isUpperCase() || it[0].isDigit() }
+        return caps * 10 >= words.size * 7
+    }
+
     fun clean(chunks: List<String>): List<String> {
         val out = ArrayList<String>()
         var open = false
@@ -145,7 +165,10 @@ object Cleaner {
                     out.add(p)
                 }
             }
-            if (parts.isNotEmpty()) open = !endsSentence(out[out.size - 1])
+            if (parts.isNotEmpty()) {
+                val last = out[out.size - 1]
+                open = !endsSentence(last) && !looksLikeLabel(last)
+            }
         }
         return out
     }
