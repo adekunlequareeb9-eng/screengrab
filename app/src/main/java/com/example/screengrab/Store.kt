@@ -101,7 +101,8 @@ object SessionStore {
         lines: List<String>,
         apps: Collection<String>,
         startedAt: Long,
-        md: Boolean
+        md: Boolean,
+        skipped: List<Pair<String, String>> = emptyList()
     ): File? {
         if (lines.isEmpty()) return null
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(startedAt))
@@ -119,11 +120,21 @@ object SessionStore {
         for (l in lines) {
             sb.append(l.replace('\r', ' ').replace('\n', NL)).append('\n')
         }
+        // Text that was on screen but not captured, with the reason (shown at the end of the Raw view).
+        for ((why, text) in skipped) {
+            sb.append("#skip|").append(why).append('|').append(text.replace('\r', ' ').replace('\n', ' ')).append('\n')
+        }
         raw.writeText(sb.toString())
         return build(c, raw, if (md) "md" else "txt")
     }
 
-    private class Loaded(val startedAt: Long, val secs: Long, val apps: List<String>, val rows: List<String>)
+    private class Loaded(
+        val startedAt: Long,
+        val secs: Long,
+        val apps: List<String>,
+        val rows: List<String>,
+        val skipped: List<Pair<String, String>>
+    )
 
     private fun load(raw: File): Loaded? {
         val all = try {
@@ -136,8 +147,14 @@ object SessionStore {
         val started = meta.getOrNull(1)?.toLongOrNull() ?: 0L
         val secs = meta.getOrNull(2)?.toLongOrNull() ?: 0L
         val apps = (meta.getOrNull(3) ?: "").split(';').filter { it.isNotEmpty() }
-        val rows = all.drop(1).map { it.replace(NL, '\n') }.filter { it.isNotEmpty() }
-        return Loaded(started, secs, apps, rows)
+        val body = all.drop(1)
+        val rows = body.filter { !it.startsWith("#skip|") }.map { it.replace(NL, '\n') }.filter { it.isNotEmpty() }
+        val skipped = body.filter { it.startsWith("#skip|") }.map {
+            val rest = it.removePrefix("#skip|")
+            val i = rest.indexOf('|')
+            if (i < 0) Pair("", rest) else Pair(rest.substring(0, i), rest.substring(i + 1))
+        }
+        return Loaded(started, secs, apps, rows, skipped)
     }
 
     /**
@@ -210,6 +227,15 @@ object SessionStore {
             val st = Junk.strip(row, words, keep)
             for (r in st.removed) sb.append("[cut: ").append(r).append("] ")
             sb.append(st.text).append('\n')
+        }
+        // Text the app saw on screen but did not capture. Anything already captured is left out of this list.
+        val captured = data.rows.joinToString("\n")
+        val missed = data.skipped.filter { !captured.contains(it.second.take(50)) }
+        if (missed.isNotEmpty()) {
+            sb.append("\n====== seen on screen but NOT captured ======\n")
+            for ((why, text) in missed.take(200)) {
+                sb.append('[').append(why).append("] ").append(text).append('\n')
+            }
         }
         return sb.toString()
     }
