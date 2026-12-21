@@ -209,7 +209,8 @@ class CaptureService : AccessibilityService() {
         return rows.map { row ->
             val nodes = row.sortedBy { it.r.left }
             val raw = nodes.joinToString(Seg.SEP.toString()) { it.s }
-            val key = nodes.filter { !Junk.isJunk(it.s, junkWords, keepWords) }.joinToString(" ") { it.s }
+            val key = nodes.map { Junk.scrub(it.s, junkWords, keepWords).text }
+                .filter { it.isNotEmpty() }.joinToString(" ")
             Row(key, raw)
         }
     }
