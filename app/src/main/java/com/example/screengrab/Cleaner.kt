@@ -28,31 +28,78 @@ object Junk {
     private val builtin = setOf("flower", "like", "free", "gift", "gifts", "coffee", "champagne", "luxury car")
     private val price = Regex("""^[₦$€£]\s?[\d,.]+$""")
 
+    private fun hasLetter(t: String): Boolean = t.any { it.isLetter() }
+
+    private fun trimEdge(t: String): String = t.trim().trim(',', ';', ':', '-', '|', '/').trim()
+
     /**
-     * A line is junk if it equals a phrase, or it is basically that phrase (the phrase is 12+ characters
-     * and the line is at most 25 characters longer). Longer text that merely mentions a phrase is story
-     * text and is kept.
+     * Cuts ad text out of one piece of text and keeps everything else.
+     *  - a piece that is exactly an ignore phrase (or a gift button or a price) goes completely;
+     *  - a phrase of 12+ characters stuck to the START or END of a piece is cut out alone, so a real
+     *    story line that has promo text attached to it keeps its story words;
+     *  - what is left over is dropped only if it has no letters at all (a stray "12" or "(3)");
+     *  - a phrase in the MIDDLE of a sentence is never touched.
      */
-    fun isJunk(line: String, words: List<String>, keep: Set<String> = emptySet()): Boolean {
-        val t = line.trim().lowercase()
-        if (t.isEmpty()) return true
-        if (t in keep) return false
-        if (t in builtin || price.matches(t)) return true
-        for (w in words) {
-            if (t == w) return true
-            if (w.length >= 12 && t.length <= w.length + 25 && t.contains(w)) return true
+    fun scrub(piece: String, words: List<String>, keep: Set<String>): Stripped {
+        var t = piece.trim()
+        if (t.isEmpty()) return Stripped("", emptyList())
+        if (t.lowercase() in keep) return Stripped(t, emptyList())
+        val removed = ArrayList<String>()
+        var changed = true
+        var guard = 0
+        while (changed && t.isNotEmpty() && guard < 8) {
+            changed = false
+            guard++
+            val low = t.lowercase()
+            if (low in builtin || price.matches(low)) {
+                removed.add(t)
+                t = ""
+                break
+            }
+            for (w in words) {
+                if (low == w) {
+                    removed.add(t)
+                    t = ""
+                    changed = true
+                    break
+                }
+                if (w.length < 12 || t.length <= w.length) continue
+                if (t.regionMatches(0, w, 0, w.length, ignoreCase = true)) {
+                    removed.add(t.substring(0, w.length))
+                    t = trimEdge(t.substring(w.length))
+                    changed = true
+                    break
+                }
+                val at = t.length - w.length
+                if (t.regionMatches(at, w, 0, w.length, ignoreCase = true)) {
+                    removed.add(t.substring(at))
+                    t = trimEdge(t.substring(0, at))
+                    changed = true
+                    break
+                }
+            }
         }
-        return false
+        if (t.isNotEmpty() && !hasLetter(t) && removed.isNotEmpty()) {
+            removed.add(t)
+            t = ""
+        }
+        return Stripped(t, removed)
     }
 
-    /** Takes the ad pieces out of one raw row. Gap markers pass through untouched. */
+    /** True if nothing real is left of this piece once the ignore list is applied. */
+    fun isJunk(line: String, words: List<String>, keep: Set<String> = emptySet()): Boolean =
+        scrub(line, words, keep).text.isEmpty()
+
+    /** Takes the ad text out of one raw row. Gap markers pass through untouched. */
     fun strip(row: String, words: List<String>, keep: Set<String>): Stripped {
         if (row == Merger.GAP) return Stripped(row, emptyList())
         val kept = ArrayList<String>()
         val removed = ArrayList<String>()
         for (seg in row.split(Seg.SEP)) {
             if (seg.isBlank()) continue
-            if (isJunk(seg, words, keep)) removed.add(seg.trim()) else kept.add(seg.trim())
+            val st = scrub(seg, words, keep)
+            if (st.text.isNotEmpty()) kept.add(st.text)
+            removed.addAll(st.removed)
         }
         return Stripped(kept.joinToString(" "), removed)
     }
