@@ -235,6 +235,7 @@ class MainActivity : Activity() {
         actions.addView(small("Export") { export(f) })
         if (SessionStore.rawFor(f).exists()) {
             actions.addView(small("Removed") { reviewRemoved(f, dlg) })
+            actions.addView(small("Raw") { showRaw(f) })
         }
         actions.addView(small("Delete") {
             AlertDialog.Builder(this).setTitle("Delete this session?")
@@ -297,6 +298,24 @@ class MainActivity : Activity() {
                 }
             }
             .setNegativeButton("Close", null)
+            .show()
+    }
+
+    /** Shows everything that was captured, including what the ignore list cuts, so nothing is a mystery. */
+    private fun showRaw(f: File) {
+        val text = SessionStore.rawPreview(this, SessionStore.rawFor(f))
+        val tv = TextView(this)
+        tv.text = if (text.length > 60000) text.substring(0, 60000) + "\n\n[... cut, use Copy for everything]" else text
+        tv.textSize = 12f
+        tv.setTextIsSelectable(true)
+        tv.setPadding(dp(12), dp(8), dp(12), dp(8))
+        val sv = ScrollView(this)
+        sv.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("Raw: everything captured")
+            .setView(sv)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy") { _, _ -> copy("raw_" + f.name, text) }
             .show()
     }
 
