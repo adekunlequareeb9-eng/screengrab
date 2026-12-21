@@ -192,6 +192,28 @@ object SessionStore {
         return f
     }
 
+    /**
+     * The whole untouched recording as readable text. Pieces the ignore list removes are shown as
+     * [cut: ...] in front of what is kept; gaps are shown as a line of dashes. Used by the Raw button.
+     */
+    fun rawPreview(c: Context, raw: File): String {
+        val data = load(raw) ?: return "No raw recording found for this session."
+        val words = Junk.parse(Prefs.junk(c))
+        val keep = Prefs.keep(c)
+        val sb = StringBuilder()
+        sb.append(data.rows.size).append(" rows captured\n\n")
+        for (row in data.rows) {
+            if (row == Merger.GAP) {
+                sb.append("------ gap: screens did not overlap ------\n")
+                continue
+            }
+            val st = Junk.strip(row, words, keep)
+            for (r in st.removed) sb.append("[cut: ").append(r).append("] ")
+            sb.append(st.text).append('\n')
+        }
+        return sb.toString()
+    }
+
     /** What the ignore list would take out of a recording, as (text, how many times), most frequent first. */
     fun removed(c: Context, raw: File): List<Pair<String, Int>> {
         val data = load(raw) ?: return emptyList()
