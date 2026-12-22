@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -41,6 +42,9 @@ class CaptureService : AccessibilityService() {
         private const val GREEN = 0xFF2E7D32.toInt()
         private const val RED = 0xFFE53935.toInt()
         private const val GRAY = 0xFF555555.toInt()
+
+        private const val TICK_MS = 200L
+        private const val MAX_SKIPPED = 2000
     }
 
     private class Item(val r: Rect, val s: String)
@@ -65,7 +69,18 @@ class CaptureService : AccessibilityService() {
     @Volatile private var junkWords: List<String> = emptyList()
     @Volatile private var keepWords: Set<String> = emptySet()
     private val apps = LinkedHashSet<String>()
+    // Text the app was told about but did not capture: text -> reason. Guarded by lock.
+    private val skipped = LinkedHashMap<String, String>()
     private var startedAt = 0L
+
+    /** Looks at the screen regularly while recording, in case the reader app sends few events. */
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!recording) return
+            schedule()
+            main.postDelayed(this, TICK_MS)
+        }
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -99,15 +114,9 @@ class CaptureService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         if (recording) {
             recording = false
-            val lines = synchronized(lock) { ArrayList(merger.rawLines()) }
-            SessionStore.save(
-                this,
-                if (up) lines.reversed() else lines,
-                synchronized(lock) { ArrayList(apps) },
-                startedAt,
-                Prefs.isMd(this)
-            )
+            save()
         }
+        main.removeCallbacks(ticker)
         closePicker()
         removeControls()
         removeBorder()
@@ -132,49 +141,76 @@ class CaptureService : AccessibilityService() {
 
     // ---------------------------------------------------------------- capture
 
+    /** Notification shade and screenshot tools are never part of what the user is reading. */
+    private fun isSystemOverlay(pkg: String): Boolean =
+        pkg == "com.android.systemui" || pkg.contains("screencapture") || pkg.contains("screenshot")
+
     private fun captureNow(force: Boolean) {
         scheduled.set(false)
         if (!recording && !force) return
+        // Android keeps a copy of the screen tree, and its positions can be left over from before a scroll.
+        if (Build.VERSION.SDK_INT >= 33) clearCache()
         val root: AccessibilityNodeInfo = (try {
             rootInActiveWindow
         } catch (e: Exception) {
             null
         }) ?: return
+        if (Build.VERSION.SDK_INT < 33) root.refresh()
         val pkg = root.packageName?.toString() ?: ""
-        if (pkg == packageName) return
+        if (pkg == packageName || isSystemOverlay(pkg)) return
 
         val items = ArrayList<Item>(64)
-        collect(root, region, items, 0)
-        if (items.isEmpty()) return
+        val missed = ArrayList<Pair<String, String>>()
+        collect(root, region, items, missed, 0)
 
         var rows = buildRows(items)
         if (up) rows = rows.reversed()
         synchronized(lock) {
-            merger.add(rows)
-            if (pkg.isNotEmpty()) apps.add(pkg)
+            for ((why, text) in missed) {
+                if (skipped.size < MAX_SKIPPED && !skipped.containsKey(text)) skipped[text] = why
+            }
+            if (rows.isNotEmpty()) {
+                merger.add(rows)
+                if (pkg.isNotEmpty()) apps.add(pkg)
+            }
         }
         main.post { updateButton() }
     }
 
-    private fun collect(n: AccessibilityNodeInfo?, reg: Rect?, out: MutableList<Item>, depth: Int) {
+    /**
+     * Walks the whole tree. A parent that claims to be invisible or outside the area does not hide its
+     * children: some reader apps report wrong bounds for the containers, so every text is judged by itself.
+     */
+    private fun collect(
+        n: AccessibilityNodeInfo?,
+        reg: Rect?,
+        out: MutableList<Item>,
+        missed: MutableList<Pair<String, String>>,
+        depth: Int
+    ) {
         if (n == null || depth > 60) return
-        if (!n.isVisibleToUser) return
-        val b = Rect()
-        n.getBoundsInScreen(b)
-        val hasSize = b.width() > 0 && b.height() > 0
-        // Skip whole branches that sit completely outside the chosen area (big speed-up).
-        if (reg != null && hasSize && !Rect.intersects(b, reg)) return
+        if (Build.VERSION.SDK_INT < 33) n.refresh()
 
-        if (!n.isPassword && hasSize) {
+        if (!n.isPassword) {
             var s = n.text?.toString()?.trim() ?: ""
             if (s.isEmpty() && n.childCount == 0) {
                 s = n.contentDescription?.toString()?.trim() ?: ""
             }
-            // Every piece of text in the area is captured, ads included. Ads are taken out later, when saving.
-            if (s.isNotEmpty() && inRegion(b, reg)) out.add(Item(b, s))
+            if (s.isNotEmpty()) {
+                val b = Rect()
+                n.getBoundsInScreen(b)
+                // Every piece of text in the area is captured, ads included. Ads are taken out later, when saving.
+                val why = when {
+                    !n.isVisibleToUser -> "reported as not visible"
+                    b.width() <= 0 || b.height() <= 0 -> "reported with zero size"
+                    !inRegion(b, reg) -> "outside the area at ${b.toShortString()}"
+                    else -> null
+                }
+                if (why == null) out.add(Item(b, s)) else missed.add(Pair(why, s))
+            }
         }
         for (i in 0 until n.childCount) {
-            collect(n.getChild(i), reg, out, depth + 1)
+            collect(n.getChild(i), reg, out, missed, depth + 1)
         }
     }
 
@@ -184,7 +220,7 @@ class CaptureService : AccessibilityService() {
         if (!i.setIntersect(b, reg)) return false
         val inter = i.width().toDouble() * i.height()
         val area = b.width().toDouble() * b.height()
-        return inter / area >= 0.3 || reg.contains(b.centerX(), b.centerY())
+        return inter / area >= 0.5 || reg.contains(b.centerX(), b.centerY())
     }
 
     /**
@@ -228,28 +264,43 @@ class CaptureService : AccessibilityService() {
         synchronized(lock) {
             merger = Merger()
             apps.clear()
+            skipped.clear()
         }
         startedAt = System.currentTimeMillis()
         recording = true
         updateButton()
         // Grab what is on screen right now, no waiting for a scroll event.
         worker.execute { captureNow(false) }
+        main.removeCallbacks(ticker)
+        main.postDelayed(ticker, TICK_MS)
+    }
+
+    private fun save(): java.io.File? {
+        val lines: List<String>
+        val used: List<String>
+        val missed: List<Pair<String, String>>
+        synchronized(lock) {
+            lines = ArrayList(merger.rawLines())
+            used = ArrayList(apps)
+            missed = skipped.map { Pair(it.value, it.key) }
+        }
+        return SessionStore.save(
+            this,
+            if (up) lines.reversed() else lines,
+            used,
+            startedAt,
+            Prefs.isMd(this),
+            missed
+        )
     }
 
     private fun stopSession() {
         recording = false
+        main.removeCallbacks(ticker)
         updateButton()
         worker.execute {
             captureNow(true) // one last snapshot
-            val lines = synchronized(lock) { ArrayList(merger.rawLines()) }
-            val used = synchronized(lock) { ArrayList(apps) }
-            val f = SessionStore.save(
-                this,
-                if (up) lines.reversed() else lines,
-                used,
-                startedAt,
-                Prefs.isMd(this)
-            )
+            val f = save()
             main.post {
                 updateButton()
                 val msg = if (f == null) "Nothing captured" else "Saved: ${f.name}"
