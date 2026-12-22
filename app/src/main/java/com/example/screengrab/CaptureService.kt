@@ -30,8 +30,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Reads the text of whatever app is on screen straight from the accessibility tree
- * (no screenshots, no OCR), so a full screen takes a few tens of milliseconds.
+ * Reads the text of whatever app is on screen from the accessibility tree. Reader apps that hand
+ * over a whole page at once are read from a screenshot of the box instead (see OcrReader).
  */
 class CaptureService : AccessibilityService() {
 
@@ -45,6 +45,9 @@ class CaptureService : AccessibilityService() {
 
         private const val TICK_MS = 200L
         private const val MAX_SKIPPED = 2000
+
+        /** Apps read from the screen picture. */
+        private val SCREEN_READ_APPS = setOf("com.cloudview.novel")
     }
 
     private class Item(val r: Rect, val s: String)
@@ -53,9 +56,14 @@ class CaptureService : AccessibilityService() {
     private val worker = Executors.newSingleThreadExecutor()
     private val lock = Any()
     private val scheduled = AtomicBoolean(false)
+    private val ocr by lazy { OcrReader(this) }
+    // What the last screen picture said, so an unchanged screen is not added again.
+    @Volatile private var lastSeen = ""
+    @Volatile private var warned = false
 
     private lateinit var wm: WindowManager
     private var controls: View? = null
+    private var controlsLp: WindowManager.LayoutParams? = null
     private var recBtn: TextView? = null
     private var border: BorderView? = null
     private var picker: View? = null
@@ -159,6 +167,11 @@ class CaptureService : AccessibilityService() {
         val pkg = root.packageName?.toString() ?: ""
         if (pkg == packageName || isSystemOverlay(pkg)) return
 
+        if (Build.VERSION.SDK_INT >= 30 && pkg in SCREEN_READ_APPS) {
+            captureScreen(pkg)
+            return
+        }
+
         val items = ArrayList<Item>(64)
         val missed = ArrayList<Pair<String, String>>()
         collect(root, region, items, missed, 0)
@@ -173,6 +186,41 @@ class CaptureService : AccessibilityService() {
                 merger.add(rows)
                 if (pkg.isNotEmpty()) apps.add(pkg)
             }
+        }
+        main.post { updateButton() }
+    }
+
+    /** Adds what is drawn inside the box right now. Runs on the worker thread. */
+    private fun captureScreen(pkg: String) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val seen = try {
+            ocr.read(region, dp(3))
+        } catch (e: Exception) {
+            val why = e.message ?: e.javaClass.simpleName
+            synchronized(lock) { skipped[why] = "could not read the screen" }
+            if (!warned) {
+                warned = true
+                main.post {
+                    Toast.makeText(
+                        this,
+                        "Could not read the screen. Turn the accessibility permission off and on.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            return
+        }
+        // Rows are compared on letters and digits only, so a misread comma does not break smart resume.
+        var rows = buildRows(seen.map { Item(it.r, it.s) }).map { row ->
+            Row(row.key.lowercase().filter { it.isLetterOrDigit() }, row.raw)
+        }
+        val now = rows.joinToString("\n") { it.key }
+        if (rows.isEmpty() || now == lastSeen) return
+        lastSeen = now
+        if (up) rows = rows.reversed()
+        synchronized(lock) {
+            merger.add(rows)
+            apps.add(pkg)
         }
         main.post { updateButton() }
     }
@@ -266,13 +314,40 @@ class CaptureService : AccessibilityService() {
             apps.clear()
             skipped.clear()
         }
+        lastSeen = ""
+        warned = false
         startedAt = System.currentTimeMillis()
         recording = true
         updateButton()
-        // Grab what is on screen right now, no waiting for a scroll event.
-        worker.execute { captureNow(false) }
+        moveControlsOutOfArea()
+        // Grab what is on screen right away (after the buttons have moved), no waiting for a scroll event.
+        main.postDelayed({ worker.execute { captureNow(false) } }, 150)
         main.removeCallbacks(ticker)
         main.postDelayed(ticker, TICK_MS)
+    }
+
+    /** The floating buttons would be in the screen picture, so they must not cover the box. */
+    private fun moveControlsOutOfArea() {
+        val row = controls ?: return
+        val lp = controlsLp ?: return
+        val r = region ?: return
+        val loc = IntArray(2)
+        row.getLocationOnScreen(loc)
+        val h = row.height
+        if (loc[1] + h <= r.top || loc[1] >= r.bottom) return
+        val target = when {
+            r.bottom + h <= resources.displayMetrics.heightPixels -> r.bottom
+            r.top - h >= 0 -> r.top - h
+            else -> {
+                Toast.makeText(this, "Make the box smaller so the buttons fit outside it", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        lp.y = target - (loc[1] - lp.y)
+        try {
+            wm.updateViewLayout(row, lp)
+        } catch (ex: Exception) {
+        }
     }
 
     private fun save(): java.io.File? {
@@ -399,6 +474,7 @@ class CaptureService : AccessibilityService() {
         try {
             wm.addView(row, lp)
             controls = row
+            controlsLp = lp
             recBtn = rec
             updateButton()
         } catch (ex: Exception) {
@@ -414,6 +490,7 @@ class CaptureService : AccessibilityService() {
             }
         }
         controls = null
+        controlsLp = null
         recBtn = null
     }
 
